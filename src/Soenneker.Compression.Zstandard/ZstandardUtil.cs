@@ -113,28 +113,29 @@ public sealed class ZstandardUtil : IZstandardUtil
             return materialize([]);
 
         using var decoder = new ZstandardDecoder();
-        MemoryStream? output = null;
+        int total = 0;
         byte[] buffer = ArrayPool<byte>.Shared.Rent(81920);
         try
         {
             while (true)
             {
-                OperationStatus status = decoder.Decompress(compressed, buffer, out int consumed, out int written);
+                OperationStatus status = decoder.Decompress(compressed, buffer.AsSpan(total), out int consumed, out int written);
                 compressed = compressed[consumed..];
+                total += written;
                 if (status == OperationStatus.Done && compressed.IsEmpty)
-                {
-                    if (output is null)
-                        return materialize(buffer.AsSpan(0, written));
+                    return materialize(buffer.AsSpan(0, total));
 
-                    output.Write(buffer.AsSpan(0, written));
-                    return materialize(output.GetBuffer().AsSpan(0, (int)output.Length));
+                if (total == buffer.Length)
+                {
+                    if (total == Array.MaxLength)
+                        throw new IOException("Decompressed data exceeds the maximum array length.");
+
+                    byte[] larger = ArrayPool<byte>.Shared.Rent((int)Math.Min(2L * total, Array.MaxLength));
+                    buffer.CopyTo(larger, 0);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = larger;
                 }
 
-                if (written > 0)
-                {
-                    output ??= new MemoryStream();
-                    output.Write(buffer.AsSpan(0, written));
-                }
                 if (status == OperationStatus.Done)
                     decoder.Reset();
                 else if (status == OperationStatus.InvalidData ||
@@ -147,7 +148,6 @@ public sealed class ZstandardUtil : IZstandardUtil
         }
         finally
         {
-            output?.Dispose();
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
