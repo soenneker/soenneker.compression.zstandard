@@ -103,7 +103,7 @@ public interface IZstandardUtil
     /// <param name="compressionLevel">Zstandard compression quality, from 1 through 22; defaults to 3. Higher levels favor compression ratio over speed.</param>
     /// <param name="cancellationToken">Token to cancel the operation.</param>
     /// <returns>A value task that completes when the file has been compressed and written.</returns>
-    /// <remarks>The complete source file is buffered in memory. The destination is replaced only after compression succeeds.</remarks>
+    /// <remarks>The source file is compressed in chunks. The destination is replaced only after compression succeeds.</remarks>
     ValueTask CompressFile(string sourceFilePath, string destinationFilePath, int compressionLevel = 3, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -113,6 +113,6 @@ public interface IZstandardUtil
     /// <param name="destinationFilePath">Path where the decompressed file will be written.</param>
     /// <param name="cancellationToken">Token to cancel the operation.</param>
     /// <returns>A value task that completes when the file has been decompressed and written.</returns>
-    /// <remarks>The compressed and decompressed contents are buffered in memory. The destination is replaced only after decompression succeeds.</remarks>
+    /// <remarks>The compressed file is decoded in chunks. The destination is replaced only after decompression succeeds.</remarks>
     ValueTask DecompressFile(string sourceFilePath, string destinationFilePath, CancellationToken cancellationToken = default);
 }

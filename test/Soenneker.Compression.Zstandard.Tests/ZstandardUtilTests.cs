@@ -5,6 +5,7 @@ using System;
 using System.Linq;
 using System.IO;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace Soenneker.Compression.Zstandard.Tests;
 
@@ -169,5 +170,47 @@ public sealed class ZstandardUtilTests : HostedUnitTest
         Action high = () => _util.Compress("value", 23);
         low.Should().Throw<ArgumentOutOfRangeException>();
         high.Should().Throw<ArgumentOutOfRangeException>();
+    }
+
+    [Test]
+    public async Task File_operations_handle_chunk_boundaries_concatenated_frames_and_truncation()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string source = Path.Combine(directory, "input");
+            string compressed = Path.Combine(directory, "input.zst");
+            string destination = Path.Combine(directory, "output");
+            var random = new Random(83);
+            foreach (int size in new[] { 0, 1, 131071, 131072, 131073, 1048575, 1048576, 1048577, 3145741 })
+            {
+                byte[] input = new byte[size];
+                random.NextBytes(input);
+                await File.WriteAllBytesAsync(source, input);
+                await _util.CompressFile(source, compressed);
+                byte[] frame = await File.ReadAllBytesAsync(compressed);
+                _util.Decompress(frame).AsSpan().SequenceEqual(input).Should().BeTrue();
+                await _util.DecompressFile(compressed, destination);
+                (await File.ReadAllBytesAsync(destination)).AsSpan().SequenceEqual(input).Should().BeTrue();
+            }
+
+            byte[] first = _util.Compress(new byte[1000000]);
+            byte[] second = _util.Compress("tail");
+            await File.WriteAllBytesAsync(compressed, [.. first, .. second]);
+            await _util.DecompressFile(compressed, compressed);
+            byte[] decoded = await File.ReadAllBytesAsync(compressed);
+            decoded.Length.Should().Be(1000004);
+            decoded.AsSpan(1000000).SequenceEqual("tail"u8).Should().BeTrue();
+
+            await File.WriteAllBytesAsync(compressed, first[..^1]);
+            await File.WriteAllTextAsync(destination, "original");
+            Func<Task> action = () => _util.DecompressFile(compressed, destination).AsTask();
+            await action.Should().ThrowAsync<InvalidDataException>();
+            (await File.ReadAllTextAsync(destination)).Should().Be("original");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 }

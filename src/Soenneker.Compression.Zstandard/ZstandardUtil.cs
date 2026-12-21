@@ -15,6 +15,21 @@ namespace Soenneker.Compression.Zstandard;
 public sealed class ZstandardUtil : IZstandardUtil
 {
     private readonly IFileUtil _fileUtil;
+    private const int _maxChunkSize = 1024 * 1024;
+
+    private static int GetChunkSize(long length) => (int)Math.Clamp(length, 16 * 1024, _maxChunkSize);
+
+    private static readonly ZstandardCompressionOptions _defaultOptions = new() { Quality = 3, AppendChecksum = true };
+
+    private static ZstandardCompressionOptions GetOptions(int compressionLevel)
+    {
+        if (compressionLevel == 3)
+            return _defaultOptions;
+
+        ArgumentOutOfRangeException.ThrowIfLessThan(compressionLevel, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(compressionLevel, 22);
+        return new ZstandardCompressionOptions { Quality = compressionLevel, AppendChecksum = true };
+    }
 
     public ZstandardUtil(IFileUtil fileUtil)
     {
@@ -81,14 +96,7 @@ public sealed class ZstandardUtil : IZstandardUtil
 
     public bool TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int written, int compressionLevel = 3)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(compressionLevel, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(compressionLevel, 22);
-
-        using var encoder = new ZstandardEncoder(new ZstandardCompressionOptions
-        {
-            Quality = compressionLevel,
-            AppendChecksum = true
-        });
+        using var encoder = new ZstandardEncoder(GetOptions(compressionLevel));
         encoder.SetSourceLength(source.Length);
         OperationStatus status = encoder.Compress(source, destination, out int consumed, out written, isFinalBlock: true);
         if (status == OperationStatus.Done && consumed == source.Length)
@@ -199,15 +207,96 @@ public sealed class ZstandardUtil : IZstandardUtil
 
     public async ValueTask CompressFile(string sourceFilePath, string destinationFilePath, int compressionLevel = 3, CancellationToken cancellationToken = default)
     {
-        byte[] source = await _fileUtil.ReadToBytes(sourceFilePath, log: false, cancellationToken).NoSync();
-        byte[] compressed = Compress(source, compressionLevel);
-        await _fileUtil.WriteAtomically(destinationFilePath, compressed, log: false, cancellationToken).NoSync();
+        cancellationToken.ThrowIfCancellationRequested();
+        ZstandardCompressionOptions options = GetOptions(compressionLevel);
+        await _fileUtil.WriteAtomically(destinationFilePath, async (destination, token) =>
+        {
+            await using FileStream source = _fileUtil.OpenRead(sourceFilePath, log: false);
+            using var encoder = new ZstandardEncoder(options);
+            long remaining = source.Length;
+            encoder.SetSourceLength(remaining);
+            int chunkSize = GetChunkSize(remaining);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(2 * chunkSize);
+            try
+            {
+                do
+                {
+                    int count = (int)Math.Min(remaining, chunkSize);
+                    await source.ReadExactlyAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
+                    remaining -= count;
+                    int start = 0;
+                    while (true)
+                    {
+                        OperationStatus status = encoder.Compress(buffer.AsSpan(start, count - start), buffer.AsSpan(chunkSize),
+                            out int consumed, out int written, isFinalBlock: remaining == 0);
+                        start += consumed;
+                        if (status == OperationStatus.InvalidData)
+                            throw new InvalidOperationException("Invalid Zstandard compression input.");
+                        if (written != 0)
+                            await destination.WriteAsync(buffer.AsMemory(chunkSize, written), token).ConfigureAwait(false);
+
+                        if (start == count && (remaining != 0 || status == OperationStatus.Done))
+                            break;
+                        if (consumed == 0 && written == 0)
+                            throw new InvalidOperationException("Zstandard compression did not complete.");
+                    }
+                } while (remaining > 0);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }, log: false, cancellationToken).NoSync();
     }
 
     public async ValueTask DecompressFile(string sourceFilePath, string destinationFilePath, CancellationToken cancellationToken = default)
     {
-        byte[] compressed = await _fileUtil.ReadToBytes(sourceFilePath, log: false, cancellationToken).NoSync();
-        byte[] decompressed = Decompress(compressed);
-        await _fileUtil.WriteAtomically(destinationFilePath, decompressed, log: false, cancellationToken).NoSync();
+        cancellationToken.ThrowIfCancellationRequested();
+        await _fileUtil.WriteAtomically(destinationFilePath, async (destination, token) =>
+        {
+            await using FileStream source = _fileUtil.OpenRead(sourceFilePath, log: false);
+            using var decoder = new ZstandardDecoder();
+            // Small frames can expand into many blocks. Leave room for at least one full block.
+            int chunkSize = Math.Max(128 * 1024, GetChunkSize(source.Length));
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(2 * chunkSize);
+            try
+            {
+                bool frameComplete = true;
+                while (true)
+                {
+                    int count = await source.ReadAsync(buffer.AsMemory(0, chunkSize), token).ConfigureAwait(false);
+                    if (count == 0)
+                    {
+                        if (!frameComplete)
+                            throw new InvalidDataException("Truncated Zstandard frame.");
+                        return;
+                    }
+
+                    int start = 0;
+                    do
+                    {
+                        OperationStatus status = decoder.Decompress(buffer.AsSpan(start, count - start), buffer.AsSpan(chunkSize),
+                            out int consumed, out int written);
+                        if (status == OperationStatus.InvalidData ||
+                            consumed == 0 && written == 0 && (start != count || status != OperationStatus.NeedMoreData))
+                            throw new InvalidDataException("Invalid Zstandard frame.");
+
+                        start += consumed;
+                        if (written != 0)
+                            await destination.WriteAsync(buffer.AsMemory(chunkSize, written), token).ConfigureAwait(false);
+
+                        frameComplete = status == OperationStatus.Done;
+                        if (frameComplete)
+                            decoder.Reset();
+                        if (start == count && status != OperationStatus.DestinationTooSmall)
+                            break;
+                    } while (true);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }, log: false, cancellationToken).NoSync();
     }
 }
