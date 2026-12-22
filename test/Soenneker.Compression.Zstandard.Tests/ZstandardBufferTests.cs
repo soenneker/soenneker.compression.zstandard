@@ -92,5 +92,29 @@ public sealed class ZstandardBufferTests
         Require(ZstandardDecoder.TryDecompress(frame, output, out int written));
         Require(written == input.Length && input.AsSpan().SequenceEqual(output));
     }
-}
 
+    [Test]
+    public void ConcurrentReuseIsIsolatedAfterShortDestinationsAndInvalidChecksums()
+    {
+        System.Threading.Tasks.Parallel.For(0, 128, i =>
+        {
+            byte[] input = new byte[64 + i * 13];
+            new Random(i).NextBytes(input);
+            int level = i % 6 + 1;
+            Require(!_util.TryCompress(input, new byte[1], out int written, level) && written == 0);
+            byte[] frame = _util.Compress(input, level);
+            byte[] output = new byte[input.Length];
+            Require(!_util.TryDecompress(frame, output.AsSpan(1), out written) && written == 0);
+
+            frame[^1] ^= 1;
+            bool rejected = false;
+            try { _util.TryDecompress(frame, output, out _); }
+            catch (InvalidDataException) { rejected = true; }
+            Require(rejected);
+
+            frame[^1] ^= 1;
+            Require(_util.TryDecompress(frame, output, out written) && written == input.Length);
+            Require(input.AsSpan().SequenceEqual(output));
+        });
+    }
+}

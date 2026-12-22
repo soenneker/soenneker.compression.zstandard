@@ -21,6 +21,11 @@ public sealed class ZstandardUtil : IZstandardUtil
 
     private static readonly ZstandardCompressionOptions _defaultOptions = new() { Quality = 3, AppendChecksum = true };
 
+    // Limit retained native workspaces to one per common quality and small input sizes.
+    private const int _maxReusableInput = 128 * 1024;
+    private static ZstandardDecoder? _decoder;
+    private static readonly ZstandardEncoder?[] _encoders = new ZstandardEncoder?[6];
+
     private static ZstandardCompressionOptions GetOptions(int compressionLevel)
     {
         if (compressionLevel == 3)
@@ -96,24 +101,81 @@ public sealed class ZstandardUtil : IZstandardUtil
 
     public bool TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int written, int compressionLevel = 3)
     {
-        using var encoder = new ZstandardEncoder(GetOptions(compressionLevel));
-        encoder.SetSourceLength(source.Length);
-        OperationStatus status = encoder.Compress(source, destination, out int consumed, out written, isFinalBlock: true);
-        if (status == OperationStatus.Done && consumed == source.Length)
-            return true;
+        bool cache = source.Length <= _maxReusableInput && compressionLevel is >= 1 and <= 6;
+        ZstandardEncoder? encoder = cache ? Interlocked.Exchange(ref _encoders[compressionLevel - 1], null) : null;
+        encoder ??= new ZstandardEncoder(GetOptions(compressionLevel));
+        try
+        {
+            encoder.SetSourceLength(source.Length);
+            OperationStatus status = encoder.Compress(source, destination, out int consumed, out written, isFinalBlock: true);
+            if (status == OperationStatus.Done && consumed == source.Length)
+            {
+                if (cache)
+                {
+                    encoder.Reset();
+                    if (Interlocked.CompareExchange(ref _encoders[compressionLevel - 1], encoder, null) == null)
+                        encoder = null;
+                }
+                return true;
+            }
 
-        written = 0;
-        if (status == OperationStatus.DestinationTooSmall)
-            return false;
+            written = 0;
+            if (status == OperationStatus.DestinationTooSmall)
+                return false;
 
-        throw new InvalidOperationException("Zstandard compression did not complete.");
+            throw new InvalidOperationException("Zstandard compression did not complete.");
+        }
+        finally
+        {
+            encoder?.Dispose();
+        }
     }
 
-    public string DecompressToString(ReadOnlySpan<byte> compressed) =>
-        Decompress(compressed, static bytes => Encoding.UTF8.GetString(bytes));
+    // A frame declares its content size when either the size flag or single-segment bit is set.
+    // Cap speculative allocations because the header is untrusted and the estimate may span frames.
+    private static bool TryGetSmallLength(ReadOnlySpan<byte> compressed, out int size)
+    {
+        if (compressed.Length >= 5 && (compressed[4] & 0xE0) != 0 &&
+            ZstandardDecoder.TryGetMaxDecompressedLength(compressed, out long length) && length is > 0 and <= 1024 * 1024)
+        {
+            size = (int)length;
+            return true;
+        }
 
-    public byte[] Decompress(ReadOnlySpan<byte> compressed) =>
-        Decompress(compressed, static bytes => bytes.ToArray());
+        size = 0;
+        return false;
+    }
+
+    public string DecompressToString(ReadOnlySpan<byte> compressed)
+    {
+        if (TryGetSmallLength(compressed, out int length))
+        {
+            byte[] temporary = ArrayPool<byte>.Shared.Rent(length);
+            try
+            {
+                if (ZstandardDecoder.TryDecompress(compressed, temporary, out int written))
+                    return Encoding.UTF8.GetString(temporary, 0, written);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(temporary);
+            }
+        }
+
+        return Decompress(compressed, static bytes => Encoding.UTF8.GetString(bytes));
+    }
+
+    public byte[] Decompress(ReadOnlySpan<byte> compressed)
+    {
+        if (TryGetSmallLength(compressed, out int length))
+        {
+            byte[] output = GC.AllocateUninitializedArray<byte>(length);
+            if (ZstandardDecoder.TryDecompress(compressed, output, out int written))
+                return written == length ? output : output.AsSpan(0, written).ToArray();
+        }
+
+        return Decompress(compressed, static bytes => bytes.ToArray());
+    }
 
     private static TResult Decompress<TResult>(ReadOnlySpan<byte> compressed, Func<ReadOnlySpan<byte>, TResult> materialize)
     {
@@ -172,36 +234,53 @@ public sealed class ZstandardUtil : IZstandardUtil
         if (compressed.IsEmpty)
             return true;
 
-        using var decoder = new ZstandardDecoder();
-        Span<byte> overflow = stackalloc byte[1];
-        var total = 0;
-        while (true)
+        // Single-segment frames have a window bounded by the decoded size.
+        bool cache = compressed.Length is >= 5 and <= _maxReusableInput && (compressed[4] & 0x20) != 0;
+        ZstandardDecoder? decoder = cache ? Interlocked.Exchange(ref _decoder, null) : null;
+        decoder ??= new ZstandardDecoder();
+        try
         {
-            // A nonempty scratch span lets the decoder consume checksums and empty frames
-            // even when the caller's destination is exactly full.
-            bool full = destination.IsEmpty;
-            OperationStatus status = decoder.Decompress(compressed, full ? overflow : destination, out int consumed, out int count);
-            if (status == OperationStatus.InvalidData)
-                throw new InvalidDataException("Invalid Zstandard frame.");
-            if (full && count != 0)
-                return false;
+            Span<byte> overflow = stackalloc byte[1];
+            var total = 0;
+            while (true)
+            {
+                // A nonempty scratch span lets the decoder consume checksums and empty frames
+                // even when the caller's destination is exactly full.
+                bool full = destination.IsEmpty;
+                OperationStatus status = decoder.Decompress(compressed, full ? overflow : destination, out int consumed, out int count);
+                if (status == OperationStatus.InvalidData)
+                    throw new InvalidDataException("Invalid Zstandard frame.");
+                if (full && count != 0)
+                    return false;
 
-            compressed = compressed[consumed..];
-            destination = destination[count..];
-            total += count;
-            if (status == OperationStatus.Done)
-            {
-                if (compressed.IsEmpty)
+                compressed = compressed[consumed..];
+                destination = destination[count..];
+                total += count;
+                if (status == OperationStatus.Done)
                 {
-                    written = total;
-                    return true;
+                    if (compressed.IsEmpty)
+                    {
+                        if (cache && total <= _maxReusableInput)
+                        {
+                            decoder.Reset();
+                            if (Interlocked.CompareExchange(ref _decoder, decoder, null) == null)
+                                decoder = null;
+                        }
+                        written = total;
+                        return true;
+                    }
+                    cache = false;
+                    decoder.Reset();
                 }
-                decoder.Reset();
+                else if (status == OperationStatus.NeedMoreData && compressed.IsEmpty || consumed == 0 && count == 0)
+                {
+                    throw new InvalidDataException("Invalid or truncated Zstandard frame.");
+                }
             }
-            else if (status == OperationStatus.NeedMoreData && compressed.IsEmpty || consumed == 0 && count == 0)
-            {
-                throw new InvalidDataException("Invalid or truncated Zstandard frame.");
-            }
+        }
+        finally
+        {
+            decoder?.Dispose();
         }
     }
 
