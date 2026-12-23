@@ -1,3 +1,4 @@
+using Soenneker.Utils.File.Abstract;
 using AwesomeAssertions;
 using Soenneker.Compression.Zstandard.Abstract;
 using Soenneker.Tests.HostedUnit;
@@ -186,27 +187,27 @@ public sealed class ZstandardUtilTests : HostedUnitTest
             {
                 byte[] input = new byte[size];
                 random.NextBytes(input);
-                await File.WriteAllBytesAsync(source, input);
+                await Resolve<IFileUtil>(true).Write(source, input);
                 await _util.CompressFile(source, compressed);
-                byte[] frame = await File.ReadAllBytesAsync(compressed);
+                byte[] frame = await Resolve<IFileUtil>(true).ReadToBytes(compressed);
                 _util.Decompress(frame).AsSpan().SequenceEqual(input).Should().BeTrue();
                 await _util.DecompressFile(compressed, destination);
-                (await File.ReadAllBytesAsync(destination)).AsSpan().SequenceEqual(input).Should().BeTrue();
+                (await Resolve<IFileUtil>(true).ReadToBytes(destination)).AsSpan().SequenceEqual(input).Should().BeTrue();
             }
 
             byte[] first = _util.Compress(new byte[1000000]);
             byte[] second = _util.Compress("tail");
-            await File.WriteAllBytesAsync(compressed, [.. first, .. second]);
+            await Resolve<IFileUtil>(true).Write(compressed, [.. first, .. second]);
             await _util.DecompressFile(compressed, compressed);
-            byte[] decoded = await File.ReadAllBytesAsync(compressed);
+            byte[] decoded = await Resolve<IFileUtil>(true).ReadToBytes(compressed);
             decoded.Length.Should().Be(1000004);
             decoded.AsSpan(1000000).SequenceEqual("tail"u8).Should().BeTrue();
 
-            await File.WriteAllBytesAsync(compressed, first[..^1]);
-            await File.WriteAllTextAsync(destination, "original");
+            await Resolve<IFileUtil>(true).Write(compressed, first[..^1]);
+            await Resolve<IFileUtil>(true).Write(destination, "original");
             Func<Task> action = () => _util.DecompressFile(compressed, destination).AsTask();
             await action.Should().ThrowAsync<InvalidDataException>();
-            (await File.ReadAllTextAsync(destination)).Should().Be("original");
+            (await Resolve<IFileUtil>(true).Read(destination)).Should().Be("original");
         }
         finally
         {
